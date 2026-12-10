@@ -1032,8 +1032,10 @@ test_codex_crewmate_launch_pins_standard_service_tier() {
   expect_code 0 "$status" "codex crewmate spawn should succeed"$'\n'"$out"
   assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5.6-sol high
   launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "codex --model 'gpt-5.6-sol' -c 'model_reasoning_effort=\"high\"' --dangerously-bypass-approvals-and-sandbox -c \"service_tier=\\\"default\\\"\"" \
-    "codex crewmate launch did not pin the Standard service tier beside its unchanged model and effort"
+  assert_contains "$launch" "codex --model 'gpt-5.6-sol' -c 'model_reasoning_effort=\"high\"' --dangerously-bypass-approvals-and-sandbox --disable hooks" \
+    "codex crewmate launch changed its resolved model, effort, approval, or hook flags"
+  assert_contains "$launch" "-c \"service_tier=\\\"default\\\"\"" \
+    "codex crewmate launch did not pin the Standard service tier"
   assert_not_contains "$launch" "priority" "codex crewmate launch must never request the Fast tier"
   pass "a codex crewmate launches at Standard speed with its resolved model and effort"
 }
