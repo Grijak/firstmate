@@ -2642,7 +2642,7 @@ The check runs at three points, and each asks the server again, so an earlier an
 
 - Session start: the deferred network stage prints one `BOOTSTRAP_INFO: local models: ...` line per local server named by a Pi profile in `config/crew-dispatch.json`, saying whether it answers, what is loaded, and which local candidates could take work now, or a single line saying `localSessions` is malformed, without probing.
   It is informational, bounded by `FM_LOCAL_MODEL_TIMEOUT` (default 3 seconds) per server, and never delays the digest.
-- Every handoff: the dispatch intake reruns the check on the matched rule's and the default's Pi profiles under `quota-array-dispatch`, and the [typed resolver](#typed-dispatch-resolution-env-typesafe_api_key) does the same in code.
+- Every handoff: the dispatch intake reruns the check on the matched rule's and the default's Pi profiles under `quota-array-dispatch`, and the [typed resolver](#typed-dispatch-resolution-env-fm_dispatch_provider-fm_dispatch_model) does the same in code.
   A local candidate that cannot take work now is not eligible, and when a local model fits the task but its server does not answer, firstmate tells the captain before opening any worker so the server can be started.
 - Every Pi launch: `fm-spawn.sh` reruns the check for ship, scout, secondmate, and relaunch spawns before any endpoint, worktree, or record exists, and refuses a local model that cannot take the work now.
   `fm-control.sh relaunch` asks the same question before stopping the running agent.
