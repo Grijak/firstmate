@@ -1024,8 +1024,10 @@ test_codex_relaunch_keeps_standard_service_tier_and_profile() {
   out=$(run_control "$dir" rl6c relaunch --note "same runtime"); rc=$?
   expect_code 0 "$rc" "a same-harness codex relaunch should succeed"$'\n'"$out"
   launch=$(grep 'encode launch-brief' "$dir/fake/literal")
-  assert_contains "$launch" "codex --model 'gpt-5.6-sol' -c 'model_reasoning_effort=\"high\"' --dangerously-bypass-approvals-and-sandbox -c \"service_tier=\\\"default\\\"\"" \
-    "a codex relaunch must keep its model and effort and pin the Standard service tier"
+  assert_contains "$launch" "codex --model 'gpt-5.6-sol' -c 'model_reasoning_effort=\"high\"' --dangerously-bypass-approvals-and-sandbox" \
+    "a codex relaunch must keep its model and effort"
+  assert_contains "$launch" "-c \"service_tier=\\\"default\\\"\"" \
+    "a codex relaunch must pin the Standard service tier"
   pass "fm-control relaunch: a codex replacement keeps its profile and launches at Standard speed"
 }
 
