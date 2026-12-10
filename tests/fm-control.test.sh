@@ -35,7 +35,7 @@ mkdir -p "$TMP_ROOT"
 TMP_ROOT=$(cd "$TMP_ROOT" && pwd)
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-VERIFIED_HARNESSES="claude codex opencode pi pi-signed grok kimi cursor muse omp devin commandcode"
+VERIFIED_HARNESSES="claude codex opencode pi pi-signed grok kimi cursor muse omp devin commandcode cortex abacusai"
 
 # The expectation table, written out independently of the implementation so a
 # silent change to either side shows up here. The fourth field is the composer
@@ -44,13 +44,14 @@ VERIFIED_HARNESSES="claude codex opencode pi pi-signed grok kimi cursor muse omp
 verified_adapter_contract() {  # <harness> -> exit command, interrupt key, repeat, clear key
   case "$1" in
     claude) printf '/exit\tEscape\t1\t\n' ;;
+    abacusai) printf '/exit\tEscape\t1\t\n' ;;
     codex) printf '/quit\tEscape\t1\t\n' ;;
     opencode) printf '/exit\tEscape\t2\t\n' ;;
     pi) printf '/quit\tEscape\t1\t\n' ;;
     pi-signed) printf '/quit\tEscape\t1\t\n' ;;
     omp) printf '/quit\tEscape\t1\t\n' ;;
     devin) printf '/quit\tEscape\t2\t\n' ;;
-    commandcode) printf '/quit\tEscape\t1\t\n' ;;
+    commandcode|cortex) printf '/quit\tEscape\t1\t\n' ;;
     grok) printf '/exit\tC-c\t1\t\n' ;;
     kimi) printf '/exit\tEscape\t1\t\n' ;;
     cursor) printf '/exit\tEscape\t1\t\n' ;;
@@ -71,6 +72,8 @@ verified_adapter_contract() {  # <harness> -> exit command, interrupt key, repea
 #   pane     optional capture-pane override, for an adapter whose busy verdict
 #            is read from the rendered tail.
 #   key-times  every named key with its wall-clock send time.
+#   on-escape, on-capture  optional executables run on each Escape key and each
+#            capture-pane, for an event that must land at that exact moment.
 #   devin    optional Devin screen model, which capture-pane renders as the
 #            rows devin 3000.11.1 draws: `running`, `armed`, `cancelled`,
 #            `idle`, `primed`, or `picker`. Escape moves running->armed (the
@@ -138,6 +141,7 @@ case "${1:-}" in
     else
       printf '%s\n' "$payload" >> "$D/keys"
       printf '%s %s\n' "$(perl -MTime::HiRes=time -e 'printf "%.3f", time')" "$payload" >> "$D/key-times"
+      if [ "$payload" = Escape ] && [ -x "$D/on-escape" ]; then "$D/on-escape"; fi
       if [ "$payload" = Escape ] && [ -f "$D/devin" ]; then
         case "$(cat "$D/devin")" in
           running) printf armed > "$D/devin" ;;
@@ -149,6 +153,13 @@ case "${1:-}" in
       if [ -n "${FM_FAKE_INTERRUPT_STOPS_AGENT:-}" ] \
          && { [ "$payload" = Escape ] || [ "$payload" = C-c ]; }; then
         printf 'zsh' > "$D/command"
+      fi
+      if [ -n "${FM_FAKE_SECOND_CTRL_C_STOPS_AGENT:-}" ] && [ "$payload" = C-c ]; then
+        if [ -e "$D/first-ctrl-c" ]; then
+          printf 'zsh' > "$D/command"
+        else
+          : > "$D/first-ctrl-c"
+        fi
       fi
       if [ "$payload" = Escape ] && [ -n "${FM_FAKE_MUSE_LOG:-}" ]; then
         if [ -n "${FM_FAKE_MUSE_DISAPPEAR_BEFORE_ACK:-}" ]; then
@@ -176,6 +187,7 @@ case "${1:-}" in
     done
     printf 'fakepane\n'; exit 0 ;;
   capture-pane)
+    if [ -x "$D/on-capture" ]; then "$D/on-capture"; fi
     if [ -f "$D/after-enter" ] && [ -f "$D/keys" ] && grep -qx Enter "$D/keys"; then
       # after-enter-late holds how many captures after Enter still show the
       # ordinary pane, for a screen that renders after the submit has read it.
@@ -261,6 +273,7 @@ run_control() {
     FM_FAKE_MUSE_LOG="${FM_FAKE_MUSE_LOG:-}" \
     FM_FAKE_MUSE_DISAPPEAR_BEFORE_ACK="${FM_FAKE_MUSE_DISAPPEAR_BEFORE_ACK:-}" \
     FM_FAKE_INTERRUPT_STOPS_AGENT="${FM_FAKE_INTERRUPT_STOPS_AGENT:-}" \
+    FM_FAKE_SECOND_CTRL_C_STOPS_AGENT="${FM_FAKE_SECOND_CTRL_C_STOPS_AGENT:-}" \
     FM_FAKE_DEVIN_PICKER_STUCK="${FM_FAKE_DEVIN_PICKER_STUCK:-}" \
     "$CONTROL" "$@" 2>&1
 }
@@ -299,6 +312,69 @@ test_exit_types_each_harness_verified_command() {
     assert_contains "$out" "stopped t1 harness=$harness" "exit should report the stop for $harness"
   done
   pass "fm-control exit: every verified harness gets its own verified exit command"
+}
+
+# OpenCode's composer exit key changed between major lines: 1.x exits on the
+# typed /exit, 2.x on a raw Ctrl-C. Spawn records the detected major in meta;
+# fm-control must send the key the recorded version's TUI understands. The
+# default adapter contract above (no opencode_version) already proves the
+# version-agnostic /exit fallback; this locks both recorded branches.
+test_opencode_exit_matches_recorded_major() {
+  local dir out rc
+  # 1.x: the recorded major keeps the typed /exit command.
+  dir=$(new_case exit-opencode1)
+  add_task "$dir" t1 opencode
+  printf 'opencode_version=1.18.32\n' >> "$dir/home/state/t1.meta"
+  alive_as "$dir" opencode
+  out=$(run_control "$dir" t1 exit); rc=$?
+  expect_code 0 "$rc" "exit on a recorded OpenCode 1.x task should succeed"$'\n'"$out"
+  [ "$(literals "$dir")" = /exit ] \
+    || fail "OpenCode 1.x exit must type /exit, got: $(literals "$dir")"
+  [ -z "$(keys_sent "$dir")" ] \
+    || fail "OpenCode 1.x exit must send no control key, got: $(keys_sent "$dir")"
+  assert_contains "$out" "stopped t1 harness=opencode" "OpenCode 1.x exit should report the stop"
+
+  # 2.x: the recorded major clears the composer with Ctrl-U, then exits on a
+  # raw Ctrl-C, and types nothing. An agent that stops on that Ctrl-C gets no
+  # second one.
+  dir=$(new_case exit-opencode2)
+  add_task "$dir" t1 opencode
+  printf 'opencode_version=2.0.21\n' >> "$dir/home/state/t1.meta"
+  alive_as "$dir" opencode
+  out=$(FM_FAKE_INTERRUPT_STOPS_AGENT=1 run_control "$dir" t1 exit); rc=$?
+  expect_code 0 "$rc" "exit on a recorded OpenCode 2.x task should succeed"$'\n'"$out"
+  [ "$(keys_sent "$dir" | paste -sd' ' -)" = "C-u C-c" ] \
+    || fail "OpenCode 2.x exit must send Ctrl-U then one Ctrl-C, got keys: $(keys_sent "$dir")"
+  [ -z "$(literals "$dir")" ] \
+    || fail "OpenCode 2.x exit must type no composer text, got: $(literals "$dir")"
+  assert_contains "$out" "stopped t1 harness=opencode" "OpenCode 2.x exit should report the stop"
+  pass "fm-control exit: a recorded OpenCode major picks /exit (1.x) or Ctrl-U then Ctrl-C (2.x)"
+}
+
+# An OpenCode 2 TUI whose first Ctrl-C only clears leftover composer text stays
+# alive; exit sends exactly one more Ctrl-C and then confirms the stop.
+test_opencode2_exit_retries_ctrl_c_once() {
+  local dir out rc
+  dir=$(new_case exit-opencode2-retry)
+  add_task "$dir" t1 opencode
+  printf 'opencode_version=2.0.22\n' >> "$dir/home/state/t1.meta"
+  alive_as "$dir" opencode
+  out=$(FM_FAKE_SECOND_CTRL_C_STOPS_AGENT=1 run_control "$dir" t1 exit); rc=$?
+  expect_code 0 "$rc" "exit on an OpenCode 2.x task needing a second Ctrl-C should succeed"$'\n'"$out"
+  [ "$(keys_sent "$dir" | paste -sd' ' -)" = "C-u C-c C-c" ] \
+    || fail "OpenCode 2.x exit must retry Ctrl-C once while the agent lives, got keys: $(keys_sent "$dir")"
+  assert_contains "$out" "stopped t1 harness=opencode" "OpenCode 2.x exit should report the stop after the retry"
+
+  dir=$(new_case exit-opencode2-stuck)
+  add_task "$dir" t1 opencode
+  printf 'opencode_version=2.0.22\n' >> "$dir/home/state/t1.meta"
+  alive_as "$dir" opencode
+  out=$(run_control "$dir" t1 exit); rc=$?
+  [ "$rc" -ne 0 ] || fail "exit on an OpenCode 2.x agent that never stops must fail"$'\n'"$out"
+  [ "$(keys_sent "$dir" | paste -sd' ' -)" = "C-u C-c C-c" ] \
+    || fail "OpenCode 2.x exit must retry Ctrl-C only once, got keys: $(keys_sent "$dir")"
+  assert_contains "$out" "exit=unconfirmed" "a still-alive OpenCode 2.x agent must report an unconfirmed exit"
+  pass "fm-control exit: OpenCode 2.x retries Ctrl-C exactly once while the agent is still alive"
 }
 
 test_interrupt_sends_each_harness_verified_key() {
@@ -351,6 +427,137 @@ test_devin_interrupt_invalidates_busy() {
   awk -v g="$gap" 'BEGIN{exit !(g >= 0.5)}' \
     || fail "Devin's second Escape came ${gap}s after the first; under 0.5s a turn ending between them pairs into the revert picker"
   pass "fm-control Devin interrupt: second press only after the armed hint, then busy invalidated without fabricating idle"
+}
+
+# abacusai fires no hook on an interrupt, so fm-control settles its busy record
+# from the version-pinned screen read: idle only when the screen proves no turn
+# runs on the recorded verified version, unknown otherwise, and never fabricated
+# over a newer vendor event.
+abacusai_case() {  # <name> <version> <screen-rows...>
+  local dir name=$1 version=$2
+  shift 2
+  dir=$(new_case "$name")
+  add_task "$dir" t1 abacusai
+  printf 'abacusai_version=%s\n' "$version" >> "$dir/home/state/t1.meta"
+  alive_as "$dir" abacusai
+  printf '%s\n' "$@" > "$dir/fake/pane"
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1)
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 busy --gen "$gen" \
+    --source abacusai-hook --event user-prompt-submit >/dev/null
+  printf '%s\n' "$dir"
+}
+
+test_abacusai_interrupt_settles_busy_from_pinned_screen() {
+  local dir out gen status_row='────────────── Example Model • /work/project'
+  dir=$(abacusai_case abacusai-idle 2.10.23 '◌ 1 abandoned (ctrl+o to expand)' '● Interrupted by user' "$status_row" '❯' '────')
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'cancel=unconfirmed screen=idle' 'abacusai interrupt did not report the screen read'
+  assert_grep 'state=idle source=abacusai-screen event=interrupt' "$dir/home/state/t1.busy-state" 'interrupted abacusai turn stayed busy'
+  [ "$(keys_sent "$dir")" = Escape ] || fail "abacusai interrupt should send one Escape, got: $(keys_sent "$dir")"
+  dir=$(abacusai_case abacusai-working 2.10.23 ' ↑ Scripting... 9s (esc/ctrl+c to interrupt)' "$status_row" '❯ enter to queue · ctrl+x ctrl+s to steer' '────')
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'screen=working' 'a still-running abacusai turn was not reported'
+  assert_grep 'state=unknown source=abacusai-screen event=interrupt' "$dir/home/state/t1.busy-state" 'a still-running abacusai turn was not invalidated'
+  dir=$(abacusai_case abacusai-unpinned 2.11.0 '● Interrupted by user' "$status_row" '❯' '────')
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'screen=unverified-version' 'an unverified abacusai version trusted the screen'
+  assert_grep 'state=unknown source=abacusai-screen event=interrupt' "$dir/home/state/t1.busy-state" 'an unverified abacusai version closed the record idle'
+  pass "fm-control abacusai interrupt: one Escape, idle only from the pinned screen read, unknown otherwise"
+}
+
+# abacusai_busy_after_read <case-dir> <event>: after the Escape, abacusai's
+# viewport is read once for the Rewind picker and then by the settle read. At
+# that settle read, which still shows the idle pane, <event> lands as a busy
+# hook; every later read shows the running turn the event belongs to.
+# post-key-captures counts the reads so the test can prove the retry read
+# again.
+abacusai_busy_after_read() {  # <case-dir> <event>
+  local dir=$1 event=$2
+  printf '%s\n' ' ↑ Scripting... 9s (esc/ctrl+c to interrupt)' '────────────── Example Model • /work/project' \
+    '❯ enter to queue · ctrl+x ctrl+s to steer' '────' > "$dir/fake/working"
+  cat > "$dir/fake/on-capture" <<SH
+#!/bin/sh
+[ -e "$dir/fake/keys" ] || exit 0
+n=\$(( \$(cat "$dir/fake/post-key-captures" 2>/dev/null || echo 0) + 1 ))
+printf '%s\n' "\$n" > "$dir/fake/post-key-captures"
+if [ "\$n" -eq 2 ]; then
+  : > "$dir/fake/fired"
+  exec "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 busy --current-gen --source abacusai-hook --event $event
+fi
+[ "\$n" -lt 3 ] || cp "$dir/fake/working" "$dir/fake/pane"
+SH
+  chmod +x "$dir/fake/on-capture"
+}
+
+test_abacusai_interrupt_keeps_newer_and_idle_records() {
+  local dir out before status_row='────────────── Example Model • /work/project'
+  # The turn's own Stop lands with the Escape: the screen read must not
+  # overwrite that newer vendor event.
+  dir=$(abacusai_case abacusai-race 2.10.23 '● done' "$status_row" '❯' '────')
+  printf '#!/bin/sh\nexec "%s" apply "%s" t1 idle --current-gen --source abacusai-hook --event stop --turn-ended\n' \
+    "$ROOT/bin/fm-busy-event.sh" "$dir/home/state" > "$dir/fake/on-escape"
+  chmod +x "$dir/fake/on-escape"
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'screen=superseded' 'a hook that landed after the Escape was overwritten'
+  assert_grep 'state=idle source=abacusai-hook event=stop' "$dir/home/state/t1.busy-state" 'the newer Stop record was not kept'
+  # A late PostToolUse from the interrupted turn over a screen that still reads
+  # idle when read again is not a reason to leave the record busy: the idle
+  # close is retried against the fresh seq.
+  dir=$(abacusai_case abacusai-busy-race 2.10.23 '● Interrupted by user' "$status_row" '❯' '────')
+  printf '#!/bin/sh\nexec "%s" apply "%s" t1 busy --current-gen --source abacusai-hook --event post-tool-use\n' \
+    "$ROOT/bin/fm-busy-event.sh" "$dir/home/state" > "$dir/fake/on-escape"
+  chmod +x "$dir/fake/on-escape"
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'screen=idle' 'a busy event landing after the Escape left the record superseded'
+  assert_grep 'state=idle source=abacusai-screen event=interrupt' "$dir/home/state/t1.busy-state" 'a busy event landing after the Escape stayed busy over an idle screen'
+  # A busy event landing between the idle screen read and the write, from a
+  # turn that is running (a queued prompt's UserPromptSubmit, or a PostToolUse
+  # from work the Escape did not stop), shows on the screen read again: the
+  # record must stay busy, never closed idle.
+  local event
+  for event in user-prompt-submit post-tool-use; do
+    dir=$(abacusai_case "abacusai-$event-after-read" 2.10.23 '● Interrupted by user' "$status_row" '❯' '────')
+    abacusai_busy_after_read "$dir" "$event"
+    out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+    [ -e "$dir/fake/fired" ] || fail "the $event fixture never fired at the settle read"
+    [ "$(cat "$dir/fake/post-key-captures")" -ge 3 ] || fail "the idle close was not retried with a fresh screen read after $event"
+    assert_contains "$out" 'screen=superseded' "a $event after the idle read was overwritten"
+    assert_grep "state=busy source=abacusai-hook event=$event" "$dir/home/state/t1.busy-state" "a running turn's $event after the idle read was recorded idle"
+  done
+  # A late PostToolUse on the Escape followed by that UserPromptSubmit still
+  # leaves the new turn busy.
+  dir=$(abacusai_case abacusai-tool-then-submit 2.10.23 '● Interrupted by user' "$status_row" '❯' '────')
+  printf '#!/bin/sh\nexec "%s" apply "%s" t1 busy --current-gen --source abacusai-hook --event post-tool-use\n' \
+    "$ROOT/bin/fm-busy-event.sh" "$dir/home/state" > "$dir/fake/on-escape"
+  chmod +x "$dir/fake/on-escape"
+  abacusai_busy_after_read "$dir" user-prompt-submit
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  [ -e "$dir/fake/fired" ] || fail 'the UserPromptSubmit fixture never fired after the Escape'
+  assert_contains "$out" 'screen=superseded' 'a UserPromptSubmit after a late PostToolUse was overwritten'
+  assert_grep 'state=busy source=abacusai-hook event=user-prompt-submit' "$dir/home/state/t1.busy-state" 'a new turn after a late PostToolUse was recorded idle'
+  # An Escape on a worker its own Stop already closed keeps that record when
+  # the screen proves nothing either way (here a typed draft).
+  dir=$(abacusai_case abacusai-kept 2.10.23 '● done' "$status_row" '❯ a draft the captain typed' '────')
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 idle --current-gen --source abacusai-hook --event stop >/dev/null
+  before=$(cat "$dir/home/state/t1.busy-state")
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'screen=unknown record=kept' 'an idle record was downgraded by an undecided screen'
+  [ "$(cat "$dir/home/state/t1.busy-state")" = "$before" ] || fail 'the kept idle record changed'
+  # A stray Escape that opens the Rewind picker is closed with one more Escape,
+  # never Enter, after the press gap.
+  dir=$(abacusai_case abacusai-rewind 2.10.23 '● Interrupted by user' "$status_row" '❯' '────')
+  printf '%s\n' '● Generation cancelled' ' Rewind to an earlier point' ' ↑/↓ select · Enter choose · Esc cancel' '❯ Run the command' > "$dir/fake/rewind"
+  cp "$dir/fake/pane" "$dir/fake/idle"
+  cat > "$dir/fake/on-escape" <<SH
+#!/bin/sh
+if [ -e "$dir/fake/escaped" ]; then cp "$dir/fake/idle" "$dir/fake/pane"; else : > "$dir/fake/escaped"; cp "$dir/fake/rewind" "$dir/fake/pane"; fi
+SH
+  chmod +x "$dir/fake/on-escape"
+  out=$(run_control "$dir" t1 interrupt) || fail "abacusai interrupt failed: $out"
+  assert_contains "$out" 'revert-picker=dismissed' 'the Rewind picker was not dismissed'
+  assert_contains "$out" 'screen=idle' 'the dismissed picker did not settle idle'
+  [ "$(keys_sent "$dir" | tr '\n' ' ')" = 'Escape Escape ' ] || fail "expected two Escapes and nothing else, got: $(keys_sent "$dir" | tr '\n' ' ')"
+  pass "fm-control abacusai interrupt: a newer non-busy hook wins, a late PostToolUse over a still-idle screen is closed idle, a running turn's busy event after the read stays busy, an idle record is kept, and the Rewind picker closes with Escape"
 }
 
 # The revert-picker hazard: on an idle Devin a fast double Escape opens the
@@ -506,7 +713,7 @@ test_unverified_harness_is_refused() {
 
 test_backend_key_capability_matrix() {
   local backend key
-  for backend in tmux herdr zellij cmux paseo rex; do
+  for backend in tmux herdr zellij cmux paseo rex tern; do
     # C-u is the composer clear muse's interrupt needs; every session provider
     # but Orca normalizes it (bin/backends/*.sh).
     for key in Escape Enter C-c C-u; do
@@ -568,22 +775,33 @@ test_orca_refuses_an_escape_harness_interrupt() {
 
 test_unverified_state_backends_refuse_stop_verbs() {
   local dir out rc backend
-  for backend in zellij cmux; do
+  for backend in zellij cmux tern; do
     dir=$(new_case "nostate-$backend")
-    if [ "$backend" = zellij ]; then
-      add_task "$dir" t1 claude ship zellij "sess:7"
-      {
-        echo "zellij_session=sess"
-        echo "zellij_tab_id=1"
-        echo "zellij_pane_id=7"
-      } >> "$dir/home/state/t1.meta"
-    else
-      add_task "$dir" t1 claude ship cmux "ws1:surface1"
-      {
-        echo "cmux_workspace_id=ws1"
-        echo "cmux_surface_id=surface1"
-      } >> "$dir/home/state/t1.meta"
-    fi
+    case "$backend" in
+      zellij)
+        add_task "$dir" t1 claude ship zellij "sess:7"
+        {
+          echo "zellij_session=sess"
+          echo "zellij_tab_id=1"
+          echo "zellij_pane_id=7"
+        } >> "$dir/home/state/t1.meta"
+        ;;
+      cmux)
+        add_task "$dir" t1 claude ship cmux "ws1:surface1"
+        {
+          echo "cmux_workspace_id=ws1"
+          echo "cmux_surface_id=surface1"
+        } >> "$dir/home/state/t1.meta"
+        ;;
+      tern)
+        add_task "$dir" t1 claude ship tern "9007199254740993:9223372036854775807"
+        {
+          echo "tern_session_id=9007199254740993"
+          echo "tern_tab_id=9007199254740995"
+          echo "tern_block_id=9223372036854775807"
+        } >> "$dir/home/state/t1.meta"
+        ;;
+    esac
     out=$(run_control "$dir" t1 exit); rc=$?
     expect_code 1 "$rc" "exit on $backend should refuse"$'\n'"$out"
     assert_contains "$out" "no recovery-grade agent-state classifier" \
@@ -602,7 +820,7 @@ test_unverified_state_backends_refuse_stop_verbs() {
 # relaunch onto commandcode there while the running agent is untouched.
 test_commandcode_relaunch_off_tmux_and_herdr_refuses_before_stopping() {
   local dir out rc backend meta_before
-  for backend in zellij cmux orca; do
+  for backend in zellij cmux orca tern; do
     dir=$(new_case "cc-relaunch-$backend")
     case "$backend" in
       zellij)
@@ -612,6 +830,10 @@ test_commandcode_relaunch_off_tmux_and_herdr_refuses_before_stopping() {
       cmux)
         add_task "$dir" t1 claude ship cmux "ws1:surface1"
         printf 'cmux_workspace_id=ws1\ncmux_surface_id=surface1\n' >> "$dir/home/state/t1.meta"
+        ;;
+      tern)
+        add_task "$dir" t1 claude ship tern "9007199254740993:9223372036854775807"
+        printf 'tern_session_id=9007199254740993\ntern_tab_id=9007199254740995\ntern_block_id=9223372036854775807\n' >> "$dir/home/state/t1.meta"
         ;;
       orca)
         add_task "$dir" t1 claude ship orca "term-1"
@@ -636,12 +858,34 @@ test_commandcode_relaunch_off_tmux_and_herdr_refuses_before_stopping() {
   pass "fm-control relaunch: commandcode off tmux and herdr is refused before the running agent is stopped"
 }
 
+test_hermes_profile_refusals_preserve_running_worker() {
+  local dir out rc before
+  dir=$(new_case hermes-preflight)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  before=$(cat "$dir/home/state/t1.meta")
+  out=$(run_control "$dir" t1 relaunch --harness hermes --model unsupported --note x); rc=$?
+  expect_code 1 "$rc" "Hermes must refuse a model override before stopping: $out"
+  assert_contains "$out" 'profile-owned' 'Hermes model diagnostic missing'
+  [ -z "$(literals "$dir")$(keys_sent "$dir")" ] || fail 'invalid Hermes model stopped the current worker'
+  mkdir -p "$dir/profile"
+  printf '#!/bin/sh\nprintf "%%s\\n" "%s/config.yaml"\n' "$dir/profile" > "$dir/fakebin/hermes"
+  chmod +x "$dir/fakebin/hermes"
+  printf '{"pid":%s,"gateway_state":"running","restart_requested":false,"active_agents":1,"updated_at":"%s"}\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$dir/profile/gateway_state.json"
+  out=$(run_control "$dir" t1 relaunch --harness hermes --note x); rc=$?
+  expect_code 1 "$rc" "Hermes must refuse a mid-turn gateway before stopping: $out"
+  assert_contains "$out" 'gateway' 'Hermes gateway diagnostic missing'
+  [ -z "$(literals "$dir")$(keys_sent "$dir")" ] || fail 'Hermes gateway refusal stopped the current worker'
+  [ "$(cat "$dir/home/state/t1.meta")" = "$before" ] || fail 'Hermes preflight changed task metadata'
+  pass 'fm-control relaunch: Hermes profile model and gateway refusals preserve the current worker'
+}
+
 test_state_verified_backends_are_exactly_tmux_herdr_and_rex() {
   fm_control_backend_state_verified tmux || fail "tmux has a recovery-grade classifier"
   fm_control_backend_state_verified herdr || fail "herdr has a recovery-grade classifier"
   fm_control_backend_state_verified rex || fail "rex has a recovery-grade classifier"
   local backend
-  for backend in zellij orca cmux paseo; do
+  for backend in zellij orca cmux paseo tern; do
     fm_control_backend_state_verified "$backend" \
       && fail "$backend has no recovery-grade classifier and must not claim one"
   done
@@ -1215,9 +1459,59 @@ EOF
   pass "fm-control-lib: only a runtime's own recorded session has a relaunch resume form"
 }
 
+test_claude_session_resume_needs_a_recorded_transcript_backed_session() {
+  local d root glob_root harness rid wt id other got
+  d=$(fm_test_tmproot claude-resume)
+  mkdir -p "$d"
+  root="$d/claude"
+  wt="$d/worktree"
+  id=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+  other=ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb
+  mkdir -p "$root/sessions" "$root/projects/-some-worktree"
+  printf '{"pid":4242,"sessionId":"%s","cwd":"%s"}\n' "$id" "$wt" > "$root/sessions/4242.json"
+  printf '{"pid":4343,"sessionId":"%s","cwd":"%s/elsewhere"}\n' "$other" "$d" > "$root/sessions/4343.json"
+  printf '{"pid":4444,"sessionId":"not-a-uuid","cwd":"%s"}\n' "$wt" > "$root/sessions/4444.json"
+
+  got=$(fm_control_claude_session_id "$root" "$wt" 4343 9999 4444 4242) \
+    || fail "the worktree's session file was not found among the candidate pids"
+  [ "$got" = "$id" ] || fail "expected session $id from the matching cwd, got '$got'"
+  fm_control_claude_session_id "$root" "$wt" 4343 4444 9999 >/dev/null \
+    && fail "a foreign cwd, a malformed id, and a missing file must each yield no session"
+
+  harness=claude rid=$id
+  fm_control_claude_resumable_session "$root" "$harness" "$rid" >/dev/null \
+    && fail "a session without a transcript must not be resumable"
+  : > "$root/projects/-some-worktree/$id.jsonl"
+  got=$(fm_control_claude_resumable_session "$root" "$harness" "$rid") \
+    || fail "a recorded session with a transcript must be resumable"
+  [ "$got" = "$id" ] || fail "expected resumable session $id, got '$got'"
+
+  glob_root="$d/claude[work]"
+  mkdir -p "$glob_root/projects/-some-worktree"
+  : > "$glob_root/projects/-some-worktree/$id.jsonl"
+  got=$(fm_control_claude_resumable_session "$glob_root" claude "$id") \
+    || fail "a Claude root whose name holds glob characters must still find its transcript"
+  [ "$got" = "$id" ] || fail "expected resumable session $id under the bracketed root, got '$got'"
+
+  harness=pi rid=$id
+  fm_control_claude_resumable_session "$root" "$harness" "$rid" >/dev/null \
+    && fail "a record whose harness is not claude must not resume"
+  harness=claude rid=
+  fm_control_claude_resumable_session "$root" "$harness" "$rid" >/dev/null \
+    && fail "a record with no session id must not resume"
+  harness=claude rid=../../etc
+  fm_control_claude_resumable_session "$root" "$harness" "$rid" >/dev/null \
+    && fail "a malformed session id must not resume"
+  pass "fm-control-lib: a Claude relaunch resumes only a recorded, transcript-backed session of the same harness"
+}
+
 test_exit_types_each_harness_verified_command
+test_opencode_exit_matches_recorded_major
+test_opencode2_exit_retries_ctrl_c_once
 test_interrupt_sends_each_harness_verified_key
 test_devin_interrupt_invalidates_busy
+test_abacusai_interrupt_settles_busy_from_pinned_screen
+test_abacusai_interrupt_keeps_newer_and_idle_records
 test_devin_idle_interrupt_sends_one_press
 test_devin_exit_after_turn_ended_types_quit_once
 test_devin_interrupt_dismisses_revert_picker
@@ -1226,12 +1520,14 @@ test_opencode_interrupts_twice_and_others_once
 test_unverified_harness_is_refused
 test_harness_family_resolution
 test_relaunch_resume_flag_is_per_adapter_and_reference_owner
+test_claude_session_resume_needs_a_recorded_transcript_backed_session
 test_prefixed_recorded_harness_reaches_each_control_verb
 test_backend_key_capability_matrix
 test_harness_kind_capability
 test_orca_refuses_an_escape_harness_interrupt
 test_unverified_state_backends_refuse_stop_verbs
 test_commandcode_relaunch_off_tmux_and_herdr_refuses_before_stopping
+test_hermes_profile_refusals_preserve_running_worker
 test_state_verified_backends_are_exactly_tmux_herdr_and_rex
 test_window_label_is_refused_with_the_exact_id
 test_explicit_endpoint_is_refused
