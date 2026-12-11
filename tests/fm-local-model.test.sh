@@ -499,6 +499,10 @@ serve 200 "$(llama_swap_list qwen-fast-1)"
 spawn_case full
 printf '{"localSessions":{"local-ai/qwen-fast":1}}\n' > "$HOME_DIR/config/crew-dispatch.json"
 printf 'harness=pi\nmodel=local-ai/qwen-fast\nkind=ship\n' > "$HOME_DIR/state/lm-held.meta"
+# An active crew-dispatch.json makes fm-spawn require the task's recorded
+# dispatch resolution; typed resolution is off in this home.
+mkdir -p "$HOME_DIR/data/lm-full"
+printf '%s\n' '{"task":"lm-full","status":"off","profile":null}' > "$HOME_DIR/data/lm-full/dispatch-resolution.json"
 spawn_pi lm-full --model local-ai/qwen-fast
 expect_code 1 "$RC" "a spawn on a full local model must refuse: $OUT"
 assert_contains "$OUT" "refusing to launch lm-full on a local model that cannot take it now: pi:local-ai/qwen-fast full: 1 of 1 sessions for local-ai/qwen-fast are in use by task(s) lm-held" \
